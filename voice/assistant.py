@@ -24,9 +24,20 @@ CONFIRMING = "Хорошо, оформляю."
 ASK_COMPLAINT = "Что вас беспокоит? Я подберу врача и время."
 ASK_DAY = "На какой день вас записать?"
 ASK_DAY_AGAIN = "Не разобрал дату. Назовите число и месяц."
+OFFERS = {
+    "book": "Записать вас? Скажите „да, записывайте“ или „нет“.",
+    "reschedule": "Перенести запись? Скажите „да, записывайте“ или „нет“.",
+    "cancel": "Отменить запись? Скажите „да, отменяйте“ или „нет“.",
+}
 SEARCH_DAYS = 7
 YES = re.compile(r"\W*да\b", re.IGNORECASE)
 NO = re.compile(r"\W*нет\b", re.IGNORECASE)
+
+
+@dataclass
+class Draft:
+    action: str
+    slots: Slots
 
 
 @dataclass
@@ -34,6 +45,7 @@ class Pending:
     action: str
     doctor_id: str
     start: datetime
+    appointment_id: str | None = None
     key: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
@@ -41,7 +53,7 @@ class Pending:
 class Session:
     id: str
     pending: Pending | None = None
-    draft: Slots | None = None
+    draft: Draft | None = None
     messages: list[dict] = field(default_factory=list)
 
 
@@ -155,28 +167,37 @@ class Assistant:
                 return Reply("clarify", "Сейчас нечего подтверждать.")
             return None
         if is_yes:
-            self.run_in_background(self.execute(session, session.pending))
+            self.run_in_background(session, self.execute(session, session.pending))
             return self.confirming
         if is_no:
             session.pending = None
             return Reply("action", "Хорошо, ничего не меняю.")
         if len(text.split()) <= 2:
-            return Reply("clarify", "Не расслышал. Скажите „да, записывайте“ или „нет“.")
+            return Reply("clarify", "Не расслышал. " + OFFERS[session.pending.action])
         return None
 
     async def execute(self, session: Session, pending: Pending) -> None:
+        visit = self.describe_visit(pending.doctor_id, pending.start)
+        start = pending.start.isoformat()
         try:
-            await self.clinic.book(
-                session.id, pending.doctor_id, pending.start.isoformat(), pending.key
-            )
-            visit = self.describe_visit(pending.doctor_id, pending.start)
-            await self.notify(session, f"Вы записаны: {visit}.")
-        except httpx.HTTPError:
-            session.draft = Slots(pending.doctor_id)
-            await self.notify(session, "Не получилось оформить. Назовите другой день или время.")
+            if pending.action == "cancel":
+                await self.clinic.cancel(pending.appointment_id)
+                text = f"Запись отменена: {visit}."
+            elif pending.action == "reschedule":
+                await self.clinic.reschedule(pending.appointment_id, start)
+                text = f"Запись перенесена: {visit}."
+            else:
+                await self.clinic.book(session.id, pending.doctor_id, start, pending.key)
+                text = f"Вы записаны: {visit}."
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code != httpx.codes.CONFLICT:
+                raise
+            session.draft = Draft(pending.action, Slots(pending.doctor_id))
+            text = "Это время уже занято. Назовите другой день и время."
         finally:
             if session.pending is pending:
                 session.pending = None
+        await self.notify(session, text)
 
     def describe_visit(self, doctor_id: str, start: datetime) -> str:
         doctor = self.find_doctor(doctor_id)
@@ -184,28 +205,38 @@ class Assistant:
 
     async def start_action(self, session: Session, log: dict) -> Reply | None:
         action = detect(log["transcript"])
-        if action == "book" or (action is None and session.draft):
-            return self.collect_booking(session, log["transcript"])
-        return None
-
-    def collect_booking(self, session: Session, text: str) -> Reply:
-        old = session.draft
-        slots = merge(old or Slots(), parse(text, self.doctors, self.today))
+        if action is None and session.draft is None:
+            return None
         session.pending = None
-        session.draft = slots
-        if slots.doctor_id is None:
-            return Reply("clarify", self.list_doctors() if old else ASK_COMPLAINT)
+        if action == "cancel":
+            session.draft = None
+            self.run_in_background(session, self.offer_cancel(session))
+            return self.checking
+        return self.collect_details(session, action, log["transcript"])
+
+    def collect_details(self, session: Session, action: str | None, text: str) -> Reply:
+        old = session.draft
+        action = action or old.action
+        if old and old.action != action:
+            old = None
+        slots = merge(old.slots if old else Slots(), parse(text, self.doctors, self.today))
+        session.draft = Draft(action, slots)
 
         advice = ""
-        if slots.by_complaint:
-            advice = f"С этим поможет {self.find_doctor(slots.doctor_id)['specialty']}. "
-        if slots.day_unclear or (slots.day is None and not slots.pain):
-            asked_before = old is not None and old.doctor_id is not None
+        if action == "book":
+            if slots.doctor_id is None:
+                return Reply("clarify", self.list_doctors() if old else ASK_COMPLAINT)
+            if slots.by_complaint:
+                advice = f"С этим поможет {self.find_doctor(slots.doctor_id)['specialty']}. "
+
+        is_urgent = action == "book" and slots.pain
+        if slots.day_unclear or (slots.day is None and not is_urgent):
+            asked_before = old is not None and (action == "reschedule" or old.slots.doctor_id)
             question = ASK_DAY_AGAIN if slots.day_unclear or asked_before else ASK_DAY
             return Reply("clarify", advice + question)
 
         session.draft = None
-        self.run_in_background(self.offer_booking(session, slots))
+        self.run_in_background(session, self.offer_visit(session, action, slots))
         return Reply("action", advice + CHECKING) if advice else self.checking
 
     def find_doctor(self, doctor_id: str) -> dict:
@@ -215,10 +246,16 @@ class Assistant:
         names = ", ".join(f"{doctor['specialty']} {doctor['surname']}" for doctor in self.doctors)
         return f"К какому врачу вас записать? У нас принимают {names}."
 
-    def run_in_background(self, work: Coroutine) -> None:
-        task = asyncio.create_task(work)
+    def run_in_background(self, session: Session, work: Coroutine) -> None:
+        task = asyncio.create_task(self.report_failure(session, work))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
+
+    async def report_failure(self, session: Session, work: Coroutine) -> None:
+        try:
+            await work
+        except httpx.HTTPError:
+            await self.notify(session, "Расписание сейчас недоступно. Попробуйте позже.")
 
     async def find_free(self, slots: Slots) -> list[str]:
         days = [slots.day]
@@ -230,20 +267,42 @@ class Assistant:
                 return free
         return []
 
-    async def offer_booking(self, session: Session, slots: Slots) -> None:
+    async def find_appointment(self, session: Session) -> dict | None:
+        appointments = await self.clinic.appointments(session.id)
+        if not appointments:
+            await self.notify(session, "У вас пока нет записи.")
+            return None
+        return appointments[-1]
+
+    async def offer_cancel(self, session: Session) -> None:
+        appointment = await self.find_appointment(session)
+        if appointment:
+            start = datetime.fromisoformat(appointment["start"])
+            pending = Pending("cancel", appointment["doctor_id"], start, appointment["id"])
+            await self.offer(session, pending)
+
+    async def offer_visit(self, session: Session, action: str, slots: Slots) -> None:
+        appointment_id = None
+        if action == "reschedule":
+            appointment = await self.find_appointment(session)
+            if appointment is None:
+                return
+            appointment_id = appointment["id"]
+            slots = slots._replace(doctor_id=appointment["doctor_id"])
+
         free = await self.find_free(slots)
         if not free:
             day = f"на {format_day(slots.day)}" if slots.day else "на ближайшую неделю"
-            session.draft = Slots(slots.doctor_id, at=slots.at)
+            session.draft = Draft(action, Slots(slots.doctor_id, at=slots.at))
             await self.notify(session, f"Свободного времени {day} нет. Назовите другой день.")
             return
         start = choose_slot(free, slots)
-        session.pending = Pending("book", slots.doctor_id, start)
-        await self.notify(
-            session,
-            f"{self.describe_visit(slots.doctor_id, start)}. "
-            "Записать вас? Скажите „да, записывайте“ или „нет“.",
-        )
+        await self.offer(session, Pending(action, slots.doctor_id, start, appointment_id))
+
+    async def offer(self, session: Session, pending: Pending) -> None:
+        session.pending = pending
+        visit = self.describe_visit(pending.doctor_id, pending.start)
+        await self.notify(session, f"{visit}. {OFFERS[pending.action]}")
 
     async def notify(self, session: Session, text: str) -> None:
         wav = await asyncio.to_thread(synthesize, normalize(text))

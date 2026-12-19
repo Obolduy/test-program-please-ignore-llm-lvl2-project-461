@@ -37,5 +37,7 @@ class Clinic:
     async def reschedule(self, appointment_id: str, start: str) -> dict:
         return await self.request("PATCH", f"/appointments/{appointment_id}", json={"start": start})
 
-    async def cancel(self, appointment_id: str) -> dict:
-        return await self.request("DELETE", f"/appointments/{appointment_id}")
+    async def cancel(self, appointment_id: str) -> None:
+        response = await self.http.delete(f"/appointments/{appointment_id}")
+        if response.status_code != httpx.codes.NOT_FOUND:
+            response.raise_for_status()
