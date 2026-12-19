@@ -2,18 +2,22 @@ import asyncio
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Coroutine, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import date, datetime
 
 from voice import config, llm
+from voice.actions import detect
 from voice.asr import make_recognizer
 from voice.catalog import Catalog
 from voice.clinic import Clinic
-from voice.normalize import normalize
+from voice.normalize import MONTHS, normalize
+from voice.slots import Slots, parse
 from voice.tts import load_voice, synthesize
 
 AUDIO_DIR = config.RUNTIME / "audio"
+CHECKING = "Сейчас проверю расписание."
 
 
 @dataclass
@@ -59,27 +63,45 @@ def save_audio(wav: bytes) -> str:
     return f"/audio/{name}"
 
 
+def format_day(day: date) -> str:
+    return f"{day.day} {MONTHS[day.month - 1]}"
+
+
+def choose_slot(free: list[str], slots: Slots) -> datetime:
+    starts = [datetime.fromisoformat(start) for start in free]
+    if slots.at is None:
+        return starts[0]
+    wanted = datetime.combine(slots.day, slots.at)
+    return min(starts, key=lambda start: abs(start - wanted))
+
+
 class Assistant:
     def __init__(self) -> None:
         self.clinic = Clinic()
         self.sessions: dict[str, Session] = defaultdict(Session)
         self.turns: dict[str, dict] = {}
+        self.tasks: set[asyncio.Task] = set()
 
     async def start(self) -> None:
         info = await self.clinic.info()
         self.facts = f"{info['name']}. Сегодня {info['today']}. Часы работы: {info['hours']}."
+        self.today = date.fromisoformat(info["today"])
+        self.doctors = await self.clinic.doctors()
         self.recognizer = await asyncio.to_thread(make_recognizer)
         await asyncio.to_thread(load_voice)
         self.catalog = await asyncio.to_thread(Catalog)
         self.templates = await asyncio.to_thread(self.prepare_templates)
+        self.checking = await asyncio.to_thread(self.prepare_reply, "action", CHECKING)
+
+    def prepare_reply(self, source: str, text: str) -> Reply:
+        tts_text = normalize(text)
+        return Reply(source, text, tts_text, save_audio(synthesize(tts_text)))
 
     def prepare_templates(self) -> dict[str, Reply]:
-        templates = {}
-        for item in self.catalog.items:
-            tts_text = normalize(item["answer"])
-            audio_url = save_audio(synthesize(tts_text))
-            templates[item["id"]] = Reply("template", item["answer"], tts_text, audio_url)
-        return templates
+        return {
+            item["id"]: self.prepare_reply("template", item["answer"])
+            for item in self.catalog.items
+        }
 
     async def handle_turn(self, session_id: str, wav: bytes) -> dict:
         session = self.sessions[session_id]
@@ -99,10 +121,42 @@ class Assistant:
         return log
 
     async def choose_reply(self, session: Session, log: dict) -> Reply:
-        for check in (self.find_template, self.generate):
+        for check in (self.start_action, self.find_template, self.generate):
             reply = await check(session, log)
             if reply:
                 return reply
+
+    async def start_action(self, session: Session, log: dict) -> Reply | None:
+        if detect(log["transcript"]) != "book":
+            return None
+        slots = parse(log["transcript"], self.doctors, self.today)
+        if slots.doctor_id is None or slots.day is None:
+            return None
+        self.run_in_background(self.offer_booking(session, slots))
+        return self.checking
+
+    def run_in_background(self, work: Coroutine) -> None:
+        task = asyncio.create_task(work)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def offer_booking(self, session: Session, slots: Slots) -> None:
+        free = await self.clinic.free_slots(slots.doctor_id, slots.day.isoformat())
+        if not free:
+            day = format_day(slots.day)
+            await self.notify(session, f"Свободного времени на {day} нет. Назовите другой день.")
+            return
+        start = choose_slot(free, slots)
+        doctor = next(doctor for doctor in self.doctors if doctor["id"] == slots.doctor_id)
+        await self.notify(
+            session,
+            f"{doctor['name']}, {format_day(start)} в {start:%H:%M}. "
+            "Записать вас? Скажите „да, записывайте“ или „нет“.",
+        )
+
+    async def notify(self, session: Session, text: str) -> None:
+        wav = await asyncio.to_thread(synthesize, normalize(text))
+        self.add_message(session, "background", text, save_audio(wav))
 
     async def find_template(self, session: Session, log: dict) -> Reply | None:
         with measure(log, "route"):
