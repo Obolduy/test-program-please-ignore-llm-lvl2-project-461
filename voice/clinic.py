@@ -1,5 +1,3 @@
-import uuid
-
 import httpx
 
 from voice import config
@@ -27,12 +25,12 @@ class Clinic:
     async def appointments(self, patient: str) -> list[dict]:
         return await self.request("GET", "/appointments", params={"patient": patient})
 
-    async def book(self, patient: str, doctor_id: str, start: str) -> dict:
+    async def book(self, patient: str, doctor_id: str, start: str, key: str) -> dict:
         body = {
             "patient": patient,
             "doctor_id": doctor_id,
             "start": start,
-            "idempotency_key": uuid.uuid4().hex,
+            "idempotency_key": key,
         }
         return await self.request("POST", "/appointments", json=body)
 

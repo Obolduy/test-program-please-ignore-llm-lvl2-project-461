@@ -1,11 +1,13 @@
 import asyncio
+import re
 import time
 import uuid
-from collections import defaultdict
 from collections.abc import Coroutine, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
+
+import httpx
 
 from voice import config, llm
 from voice.actions import detect
@@ -18,10 +20,23 @@ from voice.tts import load_voice, synthesize
 
 AUDIO_DIR = config.RUNTIME / "audio"
 CHECKING = "Сейчас проверю расписание."
+CONFIRMING = "Хорошо, оформляю."
+YES = re.compile(r"\W*да\b", re.IGNORECASE)
+NO = re.compile(r"\W*нет\b", re.IGNORECASE)
+
+
+@dataclass
+class Pending:
+    action: str
+    doctor_id: str
+    start: datetime
+    key: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
 @dataclass
 class Session:
+    id: str
+    pending: Pending | None = None
     messages: list[dict] = field(default_factory=list)
 
 
@@ -78,7 +93,7 @@ def choose_slot(free: list[str], slots: Slots) -> datetime:
 class Assistant:
     def __init__(self) -> None:
         self.clinic = Clinic()
-        self.sessions: dict[str, Session] = defaultdict(Session)
+        self.sessions: dict[str, Session] = {}
         self.turns: dict[str, dict] = {}
         self.tasks: set[asyncio.Task] = set()
 
@@ -92,6 +107,7 @@ class Assistant:
         self.catalog = await asyncio.to_thread(Catalog)
         self.templates = await asyncio.to_thread(self.prepare_templates)
         self.checking = await asyncio.to_thread(self.prepare_reply, "action", CHECKING)
+        self.confirming = await asyncio.to_thread(self.prepare_reply, "action", CONFIRMING)
 
     def prepare_reply(self, source: str, text: str) -> Reply:
         tts_text = normalize(text)
@@ -104,7 +120,7 @@ class Assistant:
         }
 
     async def handle_turn(self, session_id: str, wav: bytes) -> dict:
-        session = self.sessions[session_id]
+        session = self.sessions.setdefault(session_id, Session(session_id))
         log = new_log(session_id)
         with measure(log, "total"):
             with measure(log, "asr"):
@@ -121,10 +137,42 @@ class Assistant:
         return log
 
     async def choose_reply(self, session: Session, log: dict) -> Reply:
-        for check in (self.start_action, self.find_template, self.generate):
+        for check in (self.confirm, self.start_action, self.find_template, self.generate):
             reply = await check(session, log)
             if reply:
                 return reply
+
+    async def confirm(self, session: Session, log: dict) -> Reply | None:
+        text = log["transcript"]
+        is_yes, is_no = YES.match(text), NO.match(text)
+        if session.pending is None:
+            return Reply("clarify", "Сейчас нечего подтверждать.") if is_yes or is_no else None
+        if is_yes:
+            self.run_in_background(self.execute(session, session.pending))
+            return self.confirming
+        if is_no:
+            session.pending = None
+            return Reply("action", "Хорошо, ничего не меняю.")
+        if len(text.split()) <= 2:
+            return Reply("clarify", "Не расслышал. Скажите „да, записывайте“ или „нет“.")
+        return None
+
+    async def execute(self, session: Session, pending: Pending) -> None:
+        try:
+            await self.clinic.book(
+                session.id, pending.doctor_id, pending.start.isoformat(), pending.key
+            )
+            visit = self.describe_visit(pending.doctor_id, pending.start)
+            await self.notify(session, f"Вы записаны: {visit}.")
+        except httpx.HTTPError:
+            await self.notify(session, "Не получилось оформить. Назовите другой день или время.")
+        finally:
+            if session.pending is pending:
+                session.pending = None
+
+    def describe_visit(self, doctor_id: str, start: datetime) -> str:
+        doctor = next(doctor for doctor in self.doctors if doctor["id"] == doctor_id)
+        return f"{doctor['name']}, {format_day(start)} в {start:%H:%M}"
 
     async def start_action(self, session: Session, log: dict) -> Reply | None:
         if detect(log["transcript"]) != "book":
@@ -132,6 +180,7 @@ class Assistant:
         slots = parse(log["transcript"], self.doctors, self.today)
         if slots.doctor_id is None or slots.day is None:
             return None
+        session.pending = None
         self.run_in_background(self.offer_booking(session, slots))
         return self.checking
 
@@ -147,10 +196,10 @@ class Assistant:
             await self.notify(session, f"Свободного времени на {day} нет. Назовите другой день.")
             return
         start = choose_slot(free, slots)
-        doctor = next(doctor for doctor in self.doctors if doctor["id"] == slots.doctor_id)
+        session.pending = Pending("book", slots.doctor_id, start)
         await self.notify(
             session,
-            f"{doctor['name']}, {format_day(start)} в {start:%H:%M}. "
+            f"{self.describe_visit(slots.doctor_id, start)}. "
             "Записать вас? Скажите „да, записывайте“ или „нет“.",
         )
 
