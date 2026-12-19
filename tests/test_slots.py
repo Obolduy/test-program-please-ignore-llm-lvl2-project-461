@@ -3,7 +3,7 @@ from datetime import date, time
 import pytest
 
 from stand.server import DOCTORS
-from voice.slots import Slots, parse
+from voice.slots import Slots, merge, parse
 
 TODAY = date(2026, 12, 1)
 
@@ -60,6 +60,7 @@ def test_doctor(text, doctor_id):
         ("с понедельника на среду", date(2026, 12, 2)),
         ("с 5 декабря на 10 декабря", date(2026, 12, 10)),
         ("10 декабря, в четверг", date(2026, 12, 10)),
+        ("на 10 число", date(2026, 12, 10)),
     ],
 )
 def test_day(text, day):
@@ -81,3 +82,49 @@ def test_day(text, day):
 )
 def test_time(text, at):
     assert parse(text, DOCTORS, TODAY).at == at
+
+
+@pytest.mark.parametrize(
+    ("text", "doctor_id", "pain"),
+    [
+        ("У меня болит зуб", "smirnova", True),
+        ("Болят зубы", "smirnova", True),
+        ("Выпала пломба", "smirnova", False),
+        ("Болит зуб мудрости", "ivanov", True),
+        ("Опухла щека", "ivanov", False),
+        ("Хочу поставить брекеты", "kuznetsov", False),
+        ("Хочу записаться на чистку зубов", "orlova", False),
+        ("Пока не знаю, не больше часа", None, False),
+    ],
+)
+def test_complaint(text, doctor_id, pain):
+    slots = parse(text, DOCTORS, TODAY)
+
+    assert slots.doctor_id == doctor_id
+    assert slots.by_complaint == (doctor_id is not None)
+    assert slots.pain == pain
+
+
+def test_named_doctor_wins_over_complaint():
+    slots = parse("Болит зуб, запишите к хирургу", DOCTORS, TODAY)
+
+    assert slots.doctor_id == "ivanov"
+    assert not slots.by_complaint
+
+
+@pytest.mark.parametrize("text", ["На 32 декабря", "В декабре", "На какое-нибудь число"])
+def test_unclear_day(text):
+    assert parse(text, DOCTORS, TODAY).day_unclear
+
+
+def test_merge_keeps_known_and_replaces_new():
+    old = Slots("ivanov", date(2026, 12, 5), time(10), pain=True)
+    new = Slots(day=date(2026, 12, 10))
+
+    assert merge(old, new) == Slots("ivanov", date(2026, 12, 10), time(10), pain=True)
+
+
+def test_merge_drops_day_when_new_one_is_unclear():
+    old = Slots("ivanov", date(2026, 12, 5))
+
+    assert merge(old, Slots(day_unclear=True)).day is None
