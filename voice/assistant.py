@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 
 from voice import config, llm
 from voice.asr import make_recognizer
+from voice.catalog import Catalog
 from voice.clinic import Clinic
 from voice.normalize import normalize
 from voice.tts import load_voice, synthesize
@@ -24,6 +25,8 @@ class Session:
 class Reply:
     source: str
     text: str
+    tts_text: str = ""
+    audio_url: str = ""
 
 
 def new_log(session_id: str) -> dict:
@@ -67,6 +70,16 @@ class Assistant:
         self.facts = f"{info['name']}. Сегодня {info['today']}. Часы работы: {info['hours']}."
         self.recognizer = await asyncio.to_thread(make_recognizer)
         await asyncio.to_thread(load_voice)
+        self.catalog = await asyncio.to_thread(Catalog)
+        self.templates = await asyncio.to_thread(self.prepare_templates)
+
+    def prepare_templates(self) -> dict[str, Reply]:
+        templates = {}
+        for item in self.catalog.items:
+            tts_text = normalize(item["answer"])
+            audio_url = save_audio(synthesize(tts_text))
+            templates[item["id"]] = Reply("template", item["answer"], tts_text, audio_url)
+        return templates
 
     async def handle_turn(self, session_id: str, wav: bytes) -> dict:
         session = self.sessions[session_id]
@@ -75,15 +88,27 @@ class Assistant:
             with measure(log, "asr"):
                 log["transcript"] = await asyncio.to_thread(self.recognizer.transcribe, wav)
             reply = await self.choose_reply(session, log)
+            if not reply.audio_url:
+                await self.voice_reply(reply, log)
             log["source"] = reply.source
             log["text"] = reply.text
-            await self.voice_reply(log)
+            log["tts_text"] = reply.tts_text
+            log["audio_url"] = reply.audio_url
         self.add_message(session, "reply", log["text"], log["audio_url"])
         self.turns[log["turn_id"]] = log
         return log
 
     async def choose_reply(self, session: Session, log: dict) -> Reply:
-        return await self.generate(session, log)
+        for check in (self.find_template, self.generate):
+            reply = await check(session, log)
+            if reply:
+                return reply
+
+    async def find_template(self, session: Session, log: dict) -> Reply | None:
+        with measure(log, "route"):
+            found = await asyncio.to_thread(self.catalog.match, log["transcript"])
+        log["score"] = round(found.score, 3)
+        return self.templates[found.item["id"]] if found.item else None
 
     async def generate(self, session: Session, log: dict) -> Reply:
         with measure(log, "llm"):
@@ -92,12 +117,12 @@ class Assistant:
         log["llm_tokens"] += tokens
         return Reply("generated", text)
 
-    async def voice_reply(self, log: dict) -> None:
-        log["tts_text"] = normalize(log["text"])
+    async def voice_reply(self, reply: Reply, log: dict) -> None:
+        reply.tts_text = normalize(reply.text)
         with measure(log, "tts"):
-            wav = await asyncio.to_thread(synthesize, log["tts_text"])
+            wav = await asyncio.to_thread(synthesize, reply.tts_text)
         log["tts_calls"] += 1
-        log["audio_url"] = save_audio(wav)
+        reply.audio_url = save_audio(wav)
 
     def add_message(self, session: Session, kind: str, text: str, audio_url: str) -> None:
         session.messages.append(
